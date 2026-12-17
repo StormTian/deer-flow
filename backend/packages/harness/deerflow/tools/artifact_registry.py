@@ -550,6 +550,44 @@ def extract_artifacts_from_result(
     return entries
 
 
+_REGISTRY_HEADER = (
+    "## Available artifact handles",
+    "These are persistent handles for tool-produced artifacts. Reference them by handle in tool arguments; they resolve automatically.",
+    "Handles are local to this agent; task subagents do not share this registry. Return concrete references in delegated reports, not local handles.",
+)
+_HANDLE_ROW = re.compile(rf"^- `({_HANDLE_PREFIX}[0-9a-f]{{{_HANDLE_LENGTH}}})` -> ")
+
+
+def _complete_registry_rows(section: str) -> dict[str, str] | None:
+    """Read only complete, unambiguous lists produced by the registry renderer."""
+    prefix = "\n".join(_REGISTRY_HEADER) + "\n"
+    if not section.startswith(prefix):
+        return None
+    rows = {}
+    for line in section[len(prefix) :].split("\n"):
+        # Values are HTML-escaped, so a newline inside a label cannot forge
+        # another literal ' -> ' delimiter. Omission markers also fail here.
+        match = _HANDLE_ROW.match(line)
+        if not match or match[1] in rows or _REF_LINE_BOUNDARY_PATTERN.search(line):
+            return None
+        rows[match[1]] = line
+    return rows
+
+
+def render_artifact_changes(previous: str, current: str) -> str | None:
+    """Project additions and edits using only already-visible, escaped rows."""
+    before = _complete_registry_rows(previous)
+    after = _complete_registry_rows(current)
+    # Newest first. A removal, reorder or sliding window needs a replacement.
+    if not before or not after or list(after)[-len(before) :] != list(before):
+        return None
+    changed = [line for handle, line in after.items() if before.get(handle) != line]
+    if not changed:
+        return None
+    update = "\n".join(["## Artifact handle changes", *changed])
+    return update if len(update) < len(current) else None
+
+
 def render_artifact_registry(entries: list[ArtifactEntry], *, max_chars: int = _ARTIFACT_RENDER_CHAR_BUDGET) -> str:
     """Render the artifact registry as model-visible context.
 
@@ -565,11 +603,7 @@ def render_artifact_registry(entries: list[ArtifactEntry], *, max_chars: int = _
 
     from html import escape
 
-    lines = [
-        "## Available artifact handles",
-        "These are persistent handles for tool-produced artifacts. Reference them by handle in tool arguments; they resolve automatically.",
-    ]
-    lines.append("Handles are local to this agent; task subagents do not share this registry. Return concrete references in delegated reports, not local handles.")
+    lines = list(_REGISTRY_HEADER)
     omitted_marker = f"... {len(entries)} more artifact handles not shown"
     if len("\n".join([*lines, omitted_marker])) > max_chars:
         return omitted_marker[: max(0, max_chars)]

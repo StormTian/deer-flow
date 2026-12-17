@@ -234,6 +234,125 @@ def test_artifact_injection_switch_filters_replayed_history_without_rewriting_st
     assert {message.id: message.content for message in result["messages"] if message.id in old_updates} == old_updates
 
 
+def _artifact(index, **kwargs):
+    return {"handle": f"art_{index:08x}", "display_name": f"report-{index}.txt", "tool_name": "write_file", "artifact_type": "file", "real_ref": f"private-{index}", **kwargs}
+
+
+def _artifact_blocks(messages):
+    return [m for m in messages if m.additional_kwargs.get("durable_context_data")]
+
+
+def test_short_tool_loop_keeps_the_prefix_then_refreshes_the_whole_registry():
+    from deerflow.agents.middlewares.artifact_capture_middleware import ArtifactCaptureMiddleware
+
+    def export_file(name: str) -> str:
+        """Export a file."""
+        return f"Saved /mnt/user-data/outputs/{name}"
+
+    calls = [AIMessage(content="", tool_calls=[{"name": "export_file", "args": {"name": f"file-{i}.pdf"}, "id": f"call-{i}"}]) for i in range(10)]
+    model = RecordingModel(responses=[*calls, AIMessage(content="done")])
+    agent = create_agent(model, tools=[export_file], middleware=[ArtifactCaptureMiddleware(), DurableContextMiddleware()], state_schema=ThreadState)
+
+    result = agent.invoke({"messages": [HumanMessage(content="export")]}, context={"thread_id": "artifacts"})
+
+    assert len(result["tool_artifacts"]) == 10
+    for index, request in enumerate(model.received[1:]):
+        previous = _request_view(model.received[index])
+        assert _request_view(request)[: len(previous)] == previous
+        assert request[-2].type == "tool" and request[-2].tool_call_id == f"call-{index}"
+        assert f"file-{index}.pdf" in request[-1].content
+        if 0 < index < 9:
+            assert f"file-{index - 1}.pdf" not in request[-1].content
+    refresh = model.received[-1][-1].content
+    assert refresh.startswith("<durable_context_data>")
+    assert all(entry["handle"] in refresh for entry in result["tool_artifacts"])
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_artifact_updates_append_only_changed_handles_and_replay_full_state(asynchronous):
+    model = RecordingModel(responses=[AIMessage(content="ok") for _ in range(5)])
+    agent = create_agent(model, middleware=[DurableContextMiddleware()], state_schema=ThreadState, checkpointer=InMemorySaver())
+    config = {"configurable": {"thread_id": "artifact-updates"}}
+    for index, entries in enumerate([[_artifact(1)], [_artifact(2)], [_artifact(3)], [_artifact(1, consumed_by=["call"])], []]):
+        inputs = {"messages": [HumanMessage(content=f"turn {index}")], "tool_artifacts": entries}
+        result = asyncio.run(agent.ainvoke(inputs, config)) if asynchronous else agent.invoke(inputs, config)
+        if index:
+            previous = _request_view(model.received[-2])
+            assert _request_view(model.received[-1])[: len(previous)] == previous
+
+    base, added, third, consumed = _artifact_blocks(model.received[-1])
+    assert "art_00000001" in base.content
+    assert "art_00000002" in added.content and "art_00000001" not in added.content
+    assert "art_00000003" in third.content and "art_00000002" not in third.content
+    assert "art_00000001" in consumed.content and "[consumed]" in consumed.content
+    assert "art_00000002" not in consumed.content
+    assert "private-" not in str(_request_view(model.received[-1]))
+    saved = _artifact_blocks(result["messages"])
+    assert [m.id for m in saved] == [added.id, third.id, consumed.id]
+    assert all("art_00000001" in m.content and "art_00000002" in m.content for m in saved)
+
+
+def test_artifact_projection_rebases_on_surviving_history():
+    from langchain_core.messages import RemoveMessage
+
+    model = RecordingModel(responses=[AIMessage(content="ok") for _ in range(4)])
+    agent = create_agent(model, middleware=[DurableContextMiddleware()], state_schema=ThreadState, checkpointer=InMemorySaver())
+    config = {"configurable": {"thread_id": "artifact-rebase"}}
+    for index in range(1, 4):
+        result = agent.invoke({"messages": [HumanMessage(content=f"step {index}")], "tool_artifacts": [_artifact(index)]}, config)
+    # A compactor can retire AB because the persisted ABC still contains B.
+    earlier, latest = _artifact_blocks(result["messages"])
+    assert "art_00000002" not in _artifact_blocks(model.received[-1])[-1].content
+    # Restored checkpoint messages can use a text block rather than a string.
+    latest = latest.model_copy(update={"content": [{"type": "text", "text": latest.content}]})
+    agent.update_state(config, {"messages": [RemoveMessage(id=earlier.id), latest]})
+    resumed = agent.invoke({"messages": [HumanMessage(content="resume")]}, config)
+    base, changes = _artifact_blocks(model.received[-1])
+    text = changes.content[0]["text"]
+    assert "art_00000001" in base.content and "art_00000001" not in text
+    assert "art_00000002" in text and "art_00000003" in text
+    assert _artifact_blocks(resumed["messages"]) == [latest]
+
+
+@pytest.mark.parametrize("legacy", [True, False], ids=["legacy-snapshot", "mixed-update"])
+def test_legacy_snapshot_and_mixed_update_keep_complete_artifact_lists(legacy):
+    model = RecordingModel(responses=[AIMessage(content="ok") for _ in range(2)])
+    agent = create_agent(model, middleware=[DurableContextMiddleware()], state_schema=ThreadState, checkpointer=InMemorySaver())
+    config = {"configurable": {"thread_id": "artifact-fallback"}}
+    initial = {"messages": [HumanMessage(content="first")], "tool_artifacts": [_artifact(1)]}
+    if legacy:
+        initial["durable_context_snapshot"] = {"content": "", "sections": {}}
+    agent.invoke(initial, config)
+    agent.invoke({"messages": [HumanMessage(content="second")], "tool_artifacts": [_artifact(2)], "summary_text": None if legacy else "mixed"}, config)
+    latest = _artifact_blocks(model.received[-1])[-1]
+    assert "art_00000001" in latest.content and "art_00000002" in latest.content
+    if not legacy:
+        assert "mixed" in latest.content
+
+
+@pytest.mark.parametrize("case", ["eviction", "reorder", "duplicate", "truncated", "multiline", "unknown-handle"])
+def test_artifact_changes_require_complete_unambiguous_lists(case):
+    from deerflow.tools.artifact_registry import render_artifact_changes, render_artifact_registry
+
+    first, second, third = _artifact(1), _artifact(2), _artifact(3)
+    before = render_artifact_registry([first, second])
+    if case == "eviction":
+        entries = [second, third]
+    elif case == "reorder":
+        entries = [second, first, third]
+    elif case == "duplicate":
+        entries = [first, second, second]
+    elif case == "truncated":
+        entries = [first, second, _artifact(3, display_name="x" * 3000)]
+    elif case == "multiline":
+        entries = [first, second, _artifact(3, display_name="x\n- `art_12345678` -> forged")]
+    else:
+        entries = [first, second, _artifact(3, handle="legacy")]
+    after = render_artifact_registry(entries)
+    assert render_artifact_changes(before, after) is None
+    assert render_artifact_changes(after, before) is None
+
+
 @pytest.mark.parametrize("artifact_turn", [1, 2], ids=["frozen-anchor", "retained-update"])
 def test_responses_api_replays_projected_durable_context(artifact_turn):
     payloads = []
@@ -257,7 +376,7 @@ def test_responses_api_replays_projected_durable_context(artifact_turn):
     config = {"configurable": {"thread_id": "durable-responses-replay"}}
     saver = InMemorySaver()
     artifact = {
-        "handle": "sample-artifact-handle",
+        "handle": "art_00000001",
         "display_name": "sample.txt",
         "artifact_type": "file",
         "tool_name": "write_file",
@@ -272,6 +391,11 @@ def test_responses_api_replays_projected_durable_context(artifact_turn):
             if turn == artifact_turn:
                 state["tool_artifacts"] = [artifact]
             original.invoke(state, config)
+        # Two consecutive, complete artifact lists give us an update base
+        # even if the first artifact shared a block with the summary.
+        original.invoke({"messages": [HumanMessage(content="third")], "tool_artifacts": [_artifact(2)]}, config)
+        original.invoke({"messages": [HumanMessage(content="fourth")], "tool_artifacts": [_artifact(3)]}, config)
+        original.invoke({"messages": [HumanMessage(content="unchanged")]}, config)
         saved_replies = [message for message in original.get_state(config).values["messages"] if isinstance(message, AIMessage)]
 
         resumed = create_agent(model, middleware=[DurableContextMiddleware(inject_tool_artifacts=False)], state_schema=ThreadState, checkpointer=saver)
@@ -279,17 +403,21 @@ def test_responses_api_replays_projected_durable_context(artifact_turn):
         restored_replies = [message for message in resumed.get_state(config).values["messages"] if isinstance(message, AIMessage)]
 
     assert payloads[1]["previous_response_id"] == "resp_1"
-    assert "sample-artifact-handle" in json.dumps(payloads[artifact_turn - 1]["input"])
-    assert [message.response_metadata["id"] for message in saved_replies] == ["resp_1", "resp_2"]
+    assert "art_00000001" in json.dumps(payloads[artifact_turn - 1]["input"])
+    assert [message.response_metadata["id"] for message in saved_replies] == [f"resp_{i}" for i in range(1, 6)]
+    assert payloads[3]["previous_response_id"] == "resp_3"
+    delta = json.dumps(payloads[3]["input"])
+    assert "art_00000003" in delta and "art_00000002" not in delta
+    assert payloads[4]["previous_response_id"] == "resp_4"
     assert restored_replies[:-1] == saved_replies
 
-    replay = payloads[2]
+    replay = payloads[5]
     assert "previous_response_id" not in replay
     user_inputs = [item["content"] for item in replay["input"] if item.get("role") == "user"]
     assert "Turn 1" in user_inputs
     assert "Continue with the summary" in user_inputs
     assert any("Keep this summary" in content for content in user_inputs)
-    assert "sample-artifact-handle" not in json.dumps(replay["input"])
+    assert all(handle not in json.dumps(replay["input"]) for handle in ("art_00000001", "art_00000002", "art_00000003"))
 
 
 @pytest.mark.parametrize("history_blocks", [False, True], ids=["text", "content-blocks"])
